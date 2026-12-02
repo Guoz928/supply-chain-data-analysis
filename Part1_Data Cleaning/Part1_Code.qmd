@@ -1,0 +1,1308 @@
+---
+title: "ETW2001 Assignment 2 Part A"
+author: "Zhihao"
+format: html
+editor: visual
+---
+
+## 0. Setup
+
+```{r setup}
+library(dplyr)
+library(tidyr)
+library(naniar)
+library(knitr)
+```
+
+## 1. Import the Original Dataset
+
+```{r}
+data <- read.csv("data.csv")
+str(data)
+head(data)
+```
+
+## 2. Initial Missingness Summary
+
+```{r}
+na_counts <- colSums(is.na(data))
+na_counts[na_counts > 0]
+```
+
+```{r}
+target_vars <- c(
+  "Benefit.per.order",
+  "Sales",
+  "Order.Profit.Per.Order",
+  "Days.for.shipping..real.",
+  "Order.Item.Quantity",
+  "Order.Item.Discount.Rate",
+  "Sales.per.customer",
+  "Order.Item.Product.Price",
+  "Days.for.shipment..scheduled.",
+  "Order.Item.Discount"
+)
+```
+
+```{r}
+library(naniar)
+
+missing_summary <- function(df, vars) {
+  df[, vars] %>%
+    miss_var_summary() %>%
+    rename(Variable = variable,
+           Miss_n = n_miss,
+           Miss_pct = pct_miss) %>%
+    mutate(
+      Total_Ob    = nrow(df),
+      Complete_n   = Total_Ob - Miss_n,
+      Complete_pct = 100 - Miss_pct,
+      Miss_pct  = sprintf("%.4f", Miss_pct),
+      Complete_pct = sprintf("%.4f", Complete_pct)
+    ) %>%
+    select(Variable, Total_Ob, Miss_n, Miss_pct, Complete_n, Complete_pct)
+}
+
+initial_summary <- missing_summary(data, target_vars)
+kable(initial_summary, caption = "Initial Missingness Summary")
+```
+
+## 3. Necessary Variable
+
+```{r}
+Esse_vars <- c(
+  "Days.for.shipping..real.",
+  "Days.for.shipment..scheduled.",
+  "Benefit.per.order",
+  "Sales.per.customer",
+  "Delivery.Status",
+  "Late_delivery_risk",
+  "Customer.Segment",
+  "Order.Item.Discount",
+  "Order.Item.Discount.Rate",
+  "Order.Item.Product.Price",
+  "Order.Item.Profit.Ratio",
+  "Order.Item.Total",
+  "Order.Profit.Per.Order",
+  "Order.Status",
+  "Product.Price",
+  "Shipping.Mode"
+)
+Esse_set <- data[, Esse_vars]
+```
+
+------------------------------------------------------------------------
+
+# 4. Investigation
+
+## 4.1 Shipping Variables
+
+```{r}
+# Create a dataSet that involves every shipping vars
+shipping_vars <- c(
+  "Days.for.shipping..real.",
+  "Days.for.shipment..scheduled.",
+  "Delivery.Status",
+  "Late_delivery_risk",
+  "Order.Status",
+  "Shipping.Mode"
+)
+shipping_vars_set <- data[, shipping_vars]
+```
+
+### 4.1.1 "Days.for.shipping..real"
+
+#### 1. Investigation
+
+```{r}
+# make a table for "Days.for.shipping..real"
+shipping_vars_set[is.na(shipping_vars_set$Days.for.shipping..real.), ]
+```
+
+```{r}
+# notice that Days.for.shipping..real is related to shipping mode
+real_shipping_mode <- data %>%
+  group_by(Shipping.Mode) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Days.for.shipping..real.)),
+    Missing_Percent = round(
+      mean(is.na(Days.for.shipping..real.)) * 100,
+      4
+    )
+  )
+
+real_shipping_mode
+```
+
+```{r}
+# notice that Days.for.shipping..real is related to Delivery.Status
+# then use Delivery.Status clean the data
+missing_rows <- shipping_vars_set[
+  is.na(shipping_vars_set$Days.for.shipping..real.),
+]
+
+table(missing_rows$Delivery.Status)
+```
+
+```{r}
+# see its distribution of missing
+distribution_realShip <- data %>%
+  group_by(Delivery.Status) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Days.for.shipping..real.)),
+    Missing_Percent = round(mean(is.na(Days.for.shipping..real.)) * 100, 2),
+    Complete = sum(!is.na(Days.for.shipping..real.)),
+    Complete_Percent = round(mean(!is.na(Days.for.shipping..real.)) * 100, 2)
+  )
+
+distribution_realShip
+```
+
+#### 2. Cleaning
+
+```{r}
+# Create a copy for cleaning
+data_imputed <- data
+```
+
+```{r}
+# Calculate the average for every category in order.status
+# 1. Average shipping days for Shipping canceled
+cancel_mean_days <- mean(
+  data$Days.for.shipping..real.[
+    data$Delivery.Status == "Shipping canceled"
+  ],
+  na.rm = TRUE
+)
+
+
+# 2. Average late days for Late delivery
+late_valid <-
+  data$Delivery.Status == "Late delivery" &
+  !is.na(data$Days.for.shipping..real.) &
+  !is.na(data$Days.for.shipment..scheduled.)
+
+average_late_days <- sum(
+  data$Days.for.shipping..real.[late_valid] -
+    data$Days.for.shipment..scheduled.[late_valid]
+) / sum(late_valid)
+
+
+# 3. Average early days for Advance shipping
+advance_valid <-
+  data$Delivery.Status == "Advance shipping" &
+  !is.na(data$Days.for.shipping..real.) &
+  !is.na(data$Days.for.shipment..scheduled.)
+
+average_early_days <- sum(
+  data$Days.for.shipment..scheduled.[advance_valid] -
+    data$Days.for.shipping..real.[advance_valid]
+) / sum(advance_valid)
+```
+
+```{r}
+# Clean part
+data_imputed$Days.for.shipping..real. <- ifelse(
+  
+  !is.na(data$Days.for.shipping..real.),
+  data$Days.for.shipping..real.,
+  
+  ifelse(
+    data$Delivery.Status == "Shipping canceled",
+    pmax(1, round(cancel_mean_days)),
+    
+    ifelse(
+      data$Delivery.Status == "Late delivery",
+      pmax(1, round(
+        data$Days.for.shipment..scheduled. + average_late_days
+      )),
+      
+      ifelse(
+        data$Delivery.Status == "Advance shipping",
+        pmax(1, round(
+          data$Days.for.shipment..scheduled. - average_early_days
+        )),
+        
+        pmax(1, round(
+          data$Days.for.shipment..scheduled.
+        ))
+      )
+    )
+  )
+)
+```
+
+```{r}
+# Before
+distribution_realShip <- data %>%
+  group_by(Delivery.Status) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Days.for.shipping..real.)),
+    Missing_Percent = round(mean(is.na(Days.for.shipping..real.)) * 100, 2),
+    Complete = sum(!is.na(Days.for.shipping..real.)),
+    Complete_Percent = round(mean(!is.na(Days.for.shipping..real.)) * 100, 2)
+  )
+
+knitr::kable(
+  distribution_realShip,
+  caption = "Before"
+)
+
+
+# After
+af.clean.realshipDays1 <- data_imputed %>%
+  group_by(Delivery.Status) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Days.for.shipping..real.)),
+    Missing_Percent = round(mean(is.na(Days.for.shipping..real.)) * 100, 2),
+    Complete = sum(!is.na(Days.for.shipping..real.)),
+    Complete_Percent = round(mean(!is.na(Days.for.shipping..real.)) * 100, 2)
+  )
+
+knitr::kable(
+  af.clean.realshipDays1,
+  caption = "After"
+)
+
+
+
+# Show rows that were missing and their imputed values
+af.clean.realshipDays2 <- which(
+  is.na(data$Days.for.shipping..real.)
+)
+
+data_imputed[
+  af.clean.realshipDays2,
+  c(
+    "Delivery.Status",
+    "Days.for.shipping..real.",
+    "Days.for.shipment..scheduled."
+  )
+]
+```
+
+### 4.1.2 "days for shipment..scheduled"
+
+#### Investigation
+
+```{r}
+# make a table for "Days.for.shipment..scheduled."
+shipping_vars_set[is.na(shipping_vars_set$Days.for.shipment..scheduled.), ]
+```
+
+```{r}
+# See the missing distribution by Shipping.Mode
+distribution_schedShip <- data %>%
+  group_by(Shipping.Mode) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Days.for.shipment..scheduled.)),
+    Missing_Percent = round(
+      mean(is.na(Days.for.shipment..scheduled.)) * 100,
+      4
+    ),
+    Complete = sum(!is.na(Days.for.shipment..scheduled.)),
+    Complete_Percent = round(
+      mean(!is.na(Days.for.shipment..scheduled.)) * 100,
+      4
+    )
+  )
+
+distribution_schedShip
+```
+
+```{r}
+# Check the relationship between Shipping.Mode
+# and scheduled shipping days
+# if min = max, then it is a fixed relationship
+
+scheduled_relationship <- data %>%
+  filter(!is.na(Days.for.shipment..scheduled.)) %>%
+  group_by(Shipping.Mode) %>%
+  summarise(
+    Total = n(),
+    Min = min(Days.for.shipment..scheduled.),
+    Max = max(Days.for.shipment..scheduled.),
+    Mean = mean(Days.for.shipment..scheduled.)
+  )
+
+scheduled_relationship
+```
+
+#### Cleaning
+
+```{r}
+# Clean part
+# Recover missing scheduled shipping days
+# from the exact relationship with Shipping.Mode
+
+same_day_days <- mean(
+  data$Days.for.shipment..scheduled.[
+    data$Shipping.Mode == "Same Day"
+  ],
+  na.rm = TRUE
+)
+
+first_class_days <- mean(
+  data$Days.for.shipment..scheduled.[
+    data$Shipping.Mode == "First Class"
+  ],
+  na.rm = TRUE
+)
+
+second_class_days <- mean(
+  data$Days.for.shipment..scheduled.[
+    data$Shipping.Mode == "Second Class"
+  ],
+  na.rm = TRUE
+)
+
+standard_class_days <- mean(
+  data$Days.for.shipment..scheduled.[
+    data$Shipping.Mode == "Standard Class"
+  ],
+  na.rm = TRUE
+)
+```
+
+```{r}
+# Fill missing scheduled shipping days
+
+data_imputed$Days.for.shipment..scheduled. <- ifelse(
+  !is.na(data$Days.for.shipment..scheduled.),
+  data$Days.for.shipment..scheduled.,
+  
+  ifelse(
+    data$Shipping.Mode == "Same Day",
+    same_day_days,
+    
+    ifelse(
+      data$Shipping.Mode == "First Class",
+      first_class_days,
+      
+      ifelse(
+        data$Shipping.Mode == "Second Class",
+        second_class_days,
+        standard_class_days
+      )
+    )
+  )
+)
+```
+
+```{r}
+# Before
+knitr::kable(
+  distribution_schedShip,
+  caption = "Before"
+)
+
+
+# After
+af.clean.schedShipDays1 <- data_imputed %>%
+  group_by(Shipping.Mode) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Days.for.shipment..scheduled.)),
+    Missing_Percent = round(
+      mean(is.na(Days.for.shipment..scheduled.)) * 100,
+      4
+    ),
+    Complete = sum(!is.na(Days.for.shipment..scheduled.)),
+    Complete_Percent = round(
+      mean(!is.na(Days.for.shipment..scheduled.)) * 100,
+      4
+    )
+  )
+
+knitr::kable(
+  af.clean.schedShipDays1,
+  caption = "After"
+)
+
+
+af.clean.schedShipDays2 <- which(
+  is.na(data$Days.for.shipment..scheduled.)
+)
+
+
+# Show rows that were originally missing and their imputed values
+scheduled_imputed_rows <- data.frame(
+  
+  Shipping.Mode =
+    data$Shipping.Mode[af.clean.schedShipDays2],
+  
+  Before =
+    data$Days.for.shipment..scheduled.[af.clean.schedShipDays2],
+  
+  After =
+    data_imputed$Days.for.shipment..scheduled.[af.clean.schedShipDays2]
+)
+
+scheduled_imputed_rows
+
+
+# Final check, if it is 0, then fine
+sum(
+  is.na(
+    data_imputed$Days.for.shipment..scheduled.
+  )
+)
+```
+
+## 4.2 Business Value
+
+```{r}
+# Create a dataSet that involves every business vars
+business_vars <- c(
+  "Benefit.per.order",
+  "Order.Profit.Per.Order",
+  "Sales",
+  "Sales.per.customer",
+  "Order.Item.Quantity",
+  "Order.Item.Discount",
+  "Order.Item.Discount.Rate",
+  "Order.Item.Product.Price",
+  "Customer.Segment",
+  "Order.Status"
+)
+
+business_vars_set <- data[, business_vars]
+```
+
+### 4.2.1/4.2.2 "Benefit.per.order" & "Order.Profit.Per.Order"
+
+```{r}
+# Notice that these 2 variables are the same
+comparison_profit <- data %>%
+  filter(
+    !is.na(Benefit.per.order),
+    !is.na(Order.Profit.Per.Order)
+  ) %>%
+  summarise(
+    Total_Complete_Pairs = n(),
+    Same_Value = sum(Benefit.per.order == Order.Profit.Per.Order),
+    Same_Percent = round(
+      mean(Benefit.per.order == Order.Profit.Per.Order) * 100,
+      2
+    )
+  )
+
+comparison_profit
+```
+
+```{r}
+# check if there are data that missed at the same time
+if (sum(
+  is.na(data$Benefit.per.order) &
+    is.na(data$Order.Profit.Per.Order)
+    ) == 0)
+{
+  print("Fine")
+}else{
+  print("Bad")
+  
+}
+```
+
+### "Benefit.per.order"
+
+#### Investigation
+
+```{r}
+# Notice that it is related to Order.Status
+# So it is an MAR
+data %>%
+  group_by(Order.Status) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Benefit.per.order)),
+    Missing_Percent = round(
+      mean(is.na(Benefit.per.order)) * 100,
+      4
+    )
+  )
+```
+
+#### Cleaning
+
+```{r}
+# Clean Benefit.per.order
+
+data_imputed$Benefit.per.order <- ifelse(
+  is.na(data$Benefit.per.order),
+  data$Order.Profit.Per.Order,
+  data$Benefit.per.order
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Benefit.per.order))
+
+# After
+sum(is.na(data_imputed$Benefit.per.order))
+```
+
+```{r}
+benefit_missing_index <- which(
+  is.na(data$Benefit.per.order)
+)
+
+benefit_imputed_rows <- data.frame(
+  Order.Profit.Per.Order =
+    data$Order.Profit.Per.Order[benefit_missing_index],
+  # Before
+  Before =
+    data$Benefit.per.order[benefit_missing_index],
+  # After
+  After =
+    data_imputed$Benefit.per.order[benefit_missing_index]
+)
+
+benefit_imputed_rows
+```
+
+### "Order.Profit.Per.Order"
+
+#### Investigation
+
+```{r}
+# Check missing Order.Profit.Per.Order by Customer Segment
+
+profit_missing_segment <- data %>%
+  group_by(Customer.Segment) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Order.Profit.Per.Order)),
+    Missing_Percent = round(
+      mean(is.na(Order.Profit.Per.Order)) * 100,
+      4
+    )
+  )
+
+profit_missing_segment
+```
+
+#### Cleaning
+
+```{r}
+# Clean Order.Profit.Per.Order
+
+data_imputed$Order.Profit.Per.Order <- ifelse(
+  is.na(data$Order.Profit.Per.Order),
+  data$Benefit.per.order,
+  data$Order.Profit.Per.Order
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Order.Profit.Per.Order))
+
+# After
+sum(is.na(data_imputed$Order.Profit.Per.Order))
+```
+
+```{r}
+profit_missing_index <- which(
+  is.na(data$Order.Profit.Per.Order)
+)
+
+profit_imputed_rows <- data.frame(
+  Benefit.per.order =
+    data$Benefit.per.order[profit_missing_index],
+  # Before
+  Before =
+    data$Order.Profit.Per.Order[profit_missing_index],
+  # After
+  After =
+    data_imputed$Order.Profit.Per.Order[profit_missing_index]
+)
+
+profit_imputed_rows
+```
+
+### 4.2.3/4.2.4/4.2.5 Sales & Order.Item.Product.Price & Order.Item.Quantity
+
+### 4.2.3 Sales
+
+#### Investigation
+
+```{r}
+# Notice that it has a relationship with market
+# Check missing Sales by Market
+sales_missing_market <- data %>%
+  group_by(Market) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Sales)),
+    Missing_Percent = round(
+      mean(is.na(Sales)) * 100,
+      4
+    )
+  )
+
+sales_missing_market
+```
+
+```{r}
+# Notice that Sales= Order.Item.Product.Price * Order.Item.Quantity
+sales_relationship <- data %>%
+  filter(
+    !is.na(Sales),
+    !is.na(Order.Item.Product.Price),
+    !is.na(Order.Item.Quantity)
+  ) %>%
+  summarise(
+    Total_Complete = n(),
+    
+    Same_Value = sum(
+      round(Sales, 4) ==
+        round(Order.Item.Product.Price * Order.Item.Quantity, 4)
+    ),
+    
+    Same_Percent = round(
+      mean(
+        round(Sales, 4) ==
+          round(Order.Item.Product.Price * Order.Item.Quantity, 4)
+      ) * 100,
+      4
+    )
+  )
+
+sales_relationship
+```
+
+```{r}
+# Check if Product Price or Quantity exist when Sales is missing
+
+if (sum(
+  is.na(data$Sales) & (is.na(data$Order.Item.Product.Price) |
+                       is.na(data$Order.Item.Quantity))) == 0)
+{
+  print("fine")
+}else{
+  print("bad")
+}
+```
+
+#### Cleaning
+
+```{r}
+# Clean Sales
+
+data_imputed$Sales <- ifelse(
+  is.na(data$Sales),
+  
+  round(
+    data$Order.Item.Product.Price *
+      data$Order.Item.Quantity,
+    2
+  ),
+  
+  data$Sales
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Sales))
+
+# After
+sum(is.na(data_imputed$Sales))
+
+# df
+sales_missing_index <- which(
+  is.na(data$Sales)
+)
+
+sales_imputed_rows <- data.frame(
+  
+  Product.Price =
+    data$Order.Item.Product.Price[sales_missing_index],
+  
+  Quantity =
+    data$Order.Item.Quantity[sales_missing_index],
+  
+  Before =
+    data$Sales[sales_missing_index],
+  
+  After =
+    data_imputed$Sales[sales_missing_index]
+)
+
+sales_imputed_rows
+```
+
+### 4.2.4 Order.Item.Product.Price
+
+#### Investigation
+
+```{r}
+# find that it is related to customer.segment
+price_missing_segment <- data %>%
+  group_by(Customer.Segment) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Order.Item.Product.Price)),
+    Missing_Percent = round(
+      mean(is.na(Order.Item.Product.Price)) * 100,
+      4
+    )
+  )
+
+price_missing_segment
+```
+
+```{r}
+# Check if Product quantity or sales exist when price is missing
+if (sum(
+  is.na(data$Order.Item.Product.Price) & (is.na(data$Sales) |
+                       is.na(data$Order.Item.Quantity))) == 0)
+{
+  print("fine")
+}else{
+  print("bad")
+}
+```
+
+#### Cleaning
+
+```{r}
+# Clean Order.Item.Product.Price
+
+data_imputed$Order.Item.Product.Price <- ifelse(
+  is.na(data$Order.Item.Product.Price),
+  
+  round(
+    data$Sales / data$Order.Item.Quantity,
+    2
+  ),
+  
+  data$Order.Item.Product.Price
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Order.Item.Product.Price))
+
+# After
+sum(is.na(data_imputed$Order.Item.Product.Price))
+
+# df
+price_missing_index <- which(
+  is.na(data$Order.Item.Product.Price)
+)
+
+price_imputed_rows <- data.frame(
+  
+  Sales =
+    data$Sales[price_missing_index],
+  
+  Quantity =
+    data$Order.Item.Quantity[price_missing_index],
+  
+  Before =
+    data$Order.Item.Product.Price[price_missing_index],
+  
+  After =
+    data_imputed$Order.Item.Product.Price[price_missing_index]
+)
+
+price_imputed_rows
+```
+
+### 4.2.5 Order.Item.Quantity
+
+#### Investigation
+
+```{r}
+# Check missing Quantity by Shipping Mode
+quantity_missing_shipping <- data %>%
+  group_by(Shipping.Mode) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Order.Item.Quantity)),
+    Missing_Percent = round(
+      mean(is.na(Order.Item.Quantity)) * 100,
+      4
+    )
+  )
+
+quantity_missing_shipping # All missing value are from First Class
+```
+
+```{r}
+# Check if Sales and Product Price exist when Quantity is missing
+if (sum(
+  is.na(data$Order.Item.Quantity) & (is.na(data$Sales) |
+                                  is.na(data$Order.Item.Product.Price))) == 0)
+{
+  print("fine")
+}else{
+  print("bad")
+}
+```
+
+#### Cleaning
+
+```{r}
+# Clean Quantity
+
+data_imputed$Order.Item.Quantity <- ifelse(
+  is.na(data$Order.Item.Quantity),
+  
+  pmax(
+    1,
+    round(
+      data$Sales /
+        data$Order.Item.Product.Price
+    )
+  ),
+  
+  data$Order.Item.Quantity
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Order.Item.Quantity))
+
+# After
+sum(is.na(data_imputed$Order.Item.Quantity))
+
+
+# df
+quantity_missing_index <- which(
+  is.na(data$Order.Item.Quantity)
+)
+
+quantity_imputed_rows <- data.frame(
+  
+  Sales =
+    data$Sales[quantity_missing_index],
+  
+  Product.Price =
+    data$Order.Item.Product.Price[quantity_missing_index],
+  
+  Before =
+    data$Order.Item.Quantity[quantity_missing_index],
+  
+  After =
+    data_imputed$Order.Item.Quantity[quantity_missing_index]
+)
+
+quantity_imputed_rows
+```
+
+### 4.2.6/4.2.7/4.2.8 Order.Item.Discount & Sales.per.customer & Order.Item.Discount.Rate
+
+```{r}
+# Check the relationship between Discount, Sales and Sales per customer
+discount_relationship <- data %>%
+  filter(
+    !is.na(Order.Item.Discount),
+    !is.na(Sales),
+    !is.na(Sales.per.customer)
+  ) %>%
+  summarise(
+    Total_Complete = n(),
+    
+    Close_Value = sum(
+      abs(
+        Order.Item.Discount -
+          (Sales - Sales.per.customer)
+      ) <= 0.1
+    ),
+    # Use a close_percent here becauze multiplication by 
+    # rounding numbers is not precise
+    Close_Percent = mean(
+      abs(
+        Order.Item.Discount -
+          (Sales - Sales.per.customer)
+      ) <= 0.1
+    ) * 100
+  )
+
+discount_relationship
+```
+
+### 4.2.6 Order.Item.Discount
+
+#### Investigation
+
+```{r}
+# Check missing Order.Item.Discount by Order.Status
+discount_missing_status <- data %>%
+  group_by(Order.Status) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Order.Item.Discount)),
+    Missing_Percent = round(
+      mean(is.na(Order.Item.Discount)) * 100,
+      4
+    )
+  )
+
+discount_missing_status
+```
+
+```{r}
+# Check if Sales and Sales.per.customer exist when Discount is missing
+
+if (sum(
+  is.na(data$Order.Item.Discount) &
+  (
+    is.na(data$Sales) |
+    is.na(data$Sales.per.customer)
+  )
+) == 0) {
+  print("fine")
+} else {
+  print("bad")
+}
+```
+
+#### Cleaning
+
+```{r}
+# Clean Order.Item.Discount
+
+data_imputed$Order.Item.Discount <- ifelse(
+  is.na(data$Order.Item.Discount),
+  
+  round(
+    data$Sales - data$Sales.per.customer,
+    2
+  ),
+  
+  data$Order.Item.Discount
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Order.Item.Discount))
+
+# After
+sum(is.na(data_imputed$Order.Item.Discount))
+
+# df
+discount_missing_index <- which(
+  is.na(data$Order.Item.Discount)
+)
+
+discount_imputed_rows <- data.frame(
+  
+  Sales =
+    data$Sales[discount_missing_index],
+  
+  Sales.per.customer =
+    data$Sales.per.customer[discount_missing_index],
+  
+  Before =
+    data$Order.Item.Discount[discount_missing_index],
+  
+  After =
+    data_imputed$Order.Item.Discount[discount_missing_index]
+)
+
+discount_imputed_rows
+```
+
+### 4.2.7 Sales.per.customer
+
+#### Investigation
+
+```{r}
+# Check missing Sales.per.customer by Order.Status
+
+sales_customer_missing_status <- data %>%
+  group_by(Order.Status) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Sales.per.customer)),
+    Missing_Percent = round(
+      mean(is.na(Sales.per.customer)) * 100,
+      4
+    )
+  )
+
+sales_customer_missing_status
+```
+
+```{r}
+# Check if Sales and Discount exist when Sales.per.customer is missing
+
+if (sum(
+  is.na(data$Sales.per.customer) &
+  (
+    is.na(data$Sales) |
+    is.na(data$Order.Item.Discount)
+  )
+) == 0) {
+  print("fine")
+} else {
+  print("bad")
+}
+```
+
+#### Cleaning
+
+```{r}
+# Clean Sales.per.customer
+
+data_imputed$Sales.per.customer <- ifelse(
+  is.na(data$Sales.per.customer),
+  
+  round(
+    data$Sales - data$Order.Item.Discount,
+    2
+  ),
+  
+  data$Sales.per.customer
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Sales.per.customer))
+
+# After
+sum(is.na(data_imputed$Sales.per.customer))
+
+# df
+sales_customer_missing_index <- which(
+  is.na(data$Sales.per.customer)
+)
+
+sales_customer_imputed_rows <- data.frame(
+  
+  Sales =
+    data$Sales[sales_customer_missing_index],
+  
+  Discount =
+    data$Order.Item.Discount[sales_customer_missing_index],
+  
+  Before =
+    data$Sales.per.customer[sales_customer_missing_index],
+  
+  After =
+    data_imputed$Sales.per.customer[sales_customer_missing_index]
+)
+
+sales_customer_imputed_rows
+```
+
+### 4.2.8 Order.Item.Discount.Rate
+
+#### Relationship
+
+```{r}
+# Check the relationship between Discount Rate, Discount and Sales
+
+discount_rate_relationship <- data %>%
+  filter(
+    !is.na(Order.Item.Discount.Rate),
+    !is.na(Order.Item.Discount),
+    !is.na(Sales)
+  ) %>%
+  summarise(
+    Total_Complete = n(),
+    
+    Close_Value = sum(
+      abs(
+        Order.Item.Discount.Rate -
+          (Order.Item.Discount / Sales)
+      ) <= 0.01
+    ),
+    
+    Close_Percent = mean(
+      abs(
+        Order.Item.Discount.Rate -
+          (Order.Item.Discount / Sales)
+      ) <= 0.01
+    ) * 100
+  )
+
+discount_rate_relationship
+```
+
+#### Investigation
+
+```{r}
+# Check missing Discount Rate by Customer Segment
+
+discount_rate_missing_segment <- data %>%
+  group_by(Customer.Segment) %>%
+  summarise(
+    Total = n(),
+    Missing = sum(is.na(Order.Item.Discount.Rate)),
+    Missing_Percent = round(
+      mean(is.na(Order.Item.Discount.Rate)) * 100,
+      4
+    )
+  )
+
+discount_rate_missing_segment
+```
+
+```{r}
+# Check if Sales and Discount exist when Discount Rate is missing
+
+if (sum(
+  is.na(data$Order.Item.Discount.Rate) &
+  (
+    is.na(data$Sales) |
+    is.na(data$Order.Item.Discount) |
+    data$Sales == 0
+  )
+) == 0) {
+  print("fine")
+} else {
+  print("bad")
+}
+```
+
+#### Cleaning
+
+```{r}
+# Clean Order.Item.Discount.Rate
+
+data_imputed$Order.Item.Discount.Rate <- ifelse(
+  is.na(data$Order.Item.Discount.Rate),
+  
+  round(
+    data$Order.Item.Discount / data$Sales,
+    2
+  ),
+  
+  data$Order.Item.Discount.Rate
+)
+```
+
+#### Showing
+
+```{r}
+# Before
+sum(is.na(data$Order.Item.Discount.Rate))
+
+# After
+sum(is.na(data_imputed$Order.Item.Discount.Rate))
+
+# df
+discount_rate_missing_index <- which(
+  is.na(data$Order.Item.Discount.Rate)
+)
+
+discount_rate_imputed_rows <- data.frame(
+  
+  Sales =
+    data$Sales[discount_rate_missing_index],
+  
+  Discount =
+    data$Order.Item.Discount[discount_rate_missing_index],
+  
+  Before =
+    data$Order.Item.Discount.Rate[discount_rate_missing_index],
+  
+  After =
+    data_imputed$Order.Item.Discount.Rate[discount_rate_missing_index]
+)
+
+discount_rate_imputed_rows
+```
+
+## 5. Final Missingness and Completeness Summary
+
+```{r}
+na_counts <- colSums(is.na(data_imputed))
+
+na_counts[na_counts != 0]
+na_counts[na_counts == 0]
+```
+
+```{r}
+## 6. Final Missingness and Completeness Summary
+
+# Before cleaning
+before_summary <- data %>%
+  summarise(
+    Benefit.per.order = sum(is.na(Benefit.per.order)),
+    Sales = sum(is.na(Sales)),
+    Order.Profit.Per.Order = sum(is.na(Order.Profit.Per.Order)),
+    Days.for.shipping..real. = sum(is.na(Days.for.shipping..real.)),
+    Order.Item.Quantity = sum(is.na(Order.Item.Quantity)),
+    Order.Item.Discount.Rate = sum(is.na(Order.Item.Discount.Rate)),
+    Sales.per.customer = sum(is.na(Sales.per.customer)),
+    Order.Item.Product.Price = sum(is.na(Order.Item.Product.Price)),
+    Days.for.shipment..scheduled. = sum(is.na(Days.for.shipment..scheduled.)),
+    Order.Item.Discount = sum(is.na(Order.Item.Discount))
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Missing_Before_n"
+  ) %>%
+  mutate(
+    Missing_Before_pct = round(Missing_Before_n / nrow(data) * 100, 2),
+    Complete_Before_pct = round(100 - Missing_Before_pct, 2)
+  )
+```
+
+```{r}
+# After cleaning
+after_summary <- data_imputed %>%
+  summarise(
+    Benefit.per.order = sum(is.na(Benefit.per.order)),
+    Sales = sum(is.na(Sales)),
+    Order.Profit.Per.Order = sum(is.na(Order.Profit.Per.Order)),
+    Days.for.shipping..real. = sum(is.na(Days.for.shipping..real.)),
+    Order.Item.Quantity = sum(is.na(Order.Item.Quantity)),
+    Order.Item.Discount.Rate = sum(is.na(Order.Item.Discount.Rate)),
+    Sales.per.customer = sum(is.na(Sales.per.customer)),
+    Order.Item.Product.Price = sum(is.na(Order.Item.Product.Price)),
+    Days.for.shipment..scheduled. = sum(is.na(Days.for.shipment..scheduled.)),
+    Order.Item.Discount = sum(is.na(Order.Item.Discount))
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Missing_After_n"
+  ) %>%
+  mutate(
+    Missing_After_pct = round(Missing_After_n / nrow(data_imputed) * 100, 2),
+    Complete_After_pct = round(100 - Missing_After_pct, 2)
+  )
+```
+
+```{r}
+# Combine before and after
+final_summary <- before_summary %>%
+  left_join(
+    after_summary,
+    by = "Variable"
+  )
+
+final_summary
+```
